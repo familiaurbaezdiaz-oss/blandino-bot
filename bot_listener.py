@@ -1,0 +1,523 @@
+"""
+BLANDINO LEADS BOT — Listener v2.0
+====================================
+Comandos del SUPERVISOR:
+  /pendientes          — ver cuántos prospectos sin asignar hay
+  /asesores            — ver lista de asesores activos con sus IDs
+  /asignar [N] [ID]    — asignar N prospectos al asesor con ese ID de Telegram
+  /stats               — ver estadísticas generales
+  /ayuda               — ver todos los comandos
+ 
+Comandos del ASESOR:
+  /start               — registrarse y obtener su ID
+  /id                  — ver su ID de Telegram
+  /misprospectos       — ver cuántos prospectos tiene asignados
+"""
+ 
+import asyncio
+import aiohttp
+import json
+import re
+import os
+import logging
+from datetime import datetime
+from urllib.parse import quote
+from dotenv import load_dotenv
+ 
+load_dotenv()
+ 
+BOT_TOKEN       = os.getenv("BOT_TOKEN", "")
+APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "")
+ADMIN_CHAT_ID   = os.getenv("ADMIN_CHAT_ID", "")
+ 
+if not BOT_TOKEN:
+    raise RuntimeError("Falta BOT_TOKEN en .env")
+ 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler("bot_listener.log", encoding="utf-8"),
+        logging.StreamHandler()
+    ]
+)
+log = logging.getLogger(__name__)
+ 
+BASE_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+ 
+MENSAJE_WHATSAPP = (
+    "Hola, espero se encuentre muy bien.\n\n"
+    "Le escribo porque actualmente muchas familias están tomando decisiones "
+    "preventivas para proteger su tranquilidad y evitar gastos inesperados.\n\n"
+    "Existen alternativas accesibles que permiten mantener respaldo familiar "
+    "sin afectar el presupuesto mensual.\n\n"
+    "Trabajo junto a Blandino orientando personas sobre opciones modernas de "
+    "previsión familiar. Si le interesa conocer más, con gusto puedo explicarle "
+    "sin compromiso."
+)
+ 
+# ======================================
+# TELEGRAM
+# ======================================
+ 
+async def get_updates(session, offset=0):
+    try:
+        url = f"{BASE_URL}/getUpdates"
+        async with session.get(url,
+                               params={"offset": offset, "timeout": 30},
+                               timeout=aiohttp.ClientTimeout(total=35)) as r:
+            data = await r.json()
+            return data.get("result", [])
+    except Exception as e:
+        log.warning(f"getUpdates error: {e}")
+        return []
+ 
+async def send_message(session, chat_id, texto, reply_markup=None):
+    try:
+        url     = f"{BASE_URL}/sendMessage"
+        payload = {
+            "chat_id":    chat_id,
+            "text":       texto,
+            "parse_mode": "Markdown",
+        }
+        if reply_markup:
+            payload["reply_markup"] = json.dumps(reply_markup)
+        async with session.post(url, json=payload,
+                                timeout=aiohttp.ClientTimeout(total=15)) as r:
+            return await r.json()
+    except Exception as e:
+        log.error(f"send_message error: {e}")
+        return {}
+ 
+# ======================================
+# APPS SCRIPT
+# ======================================
+ 
+async def llamar_apps_script(session, payload):
+    try:
+        connector = aiohttp.TCPConnector(ssl=False)
+        async with aiohttp.ClientSession(connector=connector) as s:
+            async with s.post(APPS_SCRIPT_URL, json=payload,
+                              timeout=aiohttp.ClientTimeout(total=60),
+                              allow_redirects=True,
+                              headers={"Content-Type": "application/json"}) as resp:
+                texto = await resp.text()
+                m = re.search(r'\{.*\}', texto, re.DOTALL)
+                if m:
+                    return json.loads(m.group())
+                return {"ok": False, "error": "Sin JSON"}
+    except Exception as e:
+        log.error(f"Apps Script error: {e}")
+        return {"ok": False, "error": str(e)}
+ 
+# ======================================
+# COMANDOS SUPERVISOR
+# ======================================
+ 
+def es_supervisor(chat_id):
+    return str(chat_id) == str(ADMIN_CHAT_ID)
+ 
+async def cmd_pendientes(session, chat_id):
+    """Ver cuántos prospectos sin asignar hay"""
+    await send_message(session, chat_id, "⏳ Consultando prospectos pendientes...")
+    r = await llamar_apps_script(session, {"accion": "obtener_pendientes"})
+    if r.get("ok"):
+        pendientes = r.get("pendientes", 0)
+        asesores   = r.get("asesores_activos", 0)
+        msg = (
+            f"📋 *Prospectos pendientes*\n\n"
+            f"⏳ Sin asignar: *{pendientes}*\n"
+            f"👥 Asesores activos: *{asesores}*\n\n"
+            f"Usa `/asignar [cantidad] [ID_asesor]` para distribuir.\n"
+            f"Ejemplo: `/asignar 50 6497548325`"
+        )
+    else:
+        msg = f"⚠️ Error consultando: {r.get('error', 'desconocido')}"
+    await send_message(session, chat_id, msg)
+ 
+async def cmd_asesores(session, chat_id):
+    """Ver lista de asesores activos"""
+    await send_message(session, chat_id, "⏳ Consultando asesores...")
+    r = await llamar_apps_script(session, {"accion": "listar_asesores"})
+    if r.get("ok"):
+        asesores = r.get("asesores", [])
+        if not asesores:
+            msg = "❌ No hay asesores registrados.\nPide a los asesores que escriban /start al bot."
+        else:
+            msg = "👥 *Asesores activos:*\n\n"
+            for a in asesores:
+                msg += (
+                    f"👤 *{a.get('nombre', 'Sin nombre')}*\n"
+                    f"   🆔 ID: `{a.get('telegram', '')}`\n"
+                    f"   📊 Asignados: {a.get('asignados', 0)}\n"
+                    f"   ✅ Contactados: {a.get('contactados', 0)}\n\n"
+                )
+            msg += "Para asignar: `/asignar [cantidad] [ID]`"
+    else:
+        msg = f"⚠️ Error: {r.get('error', 'desconocido')}"
+    await send_message(session, chat_id, msg)
+ 
+async def cmd_asignar(session, chat_id, cantidad, telegram_asesor):
+    """Asignar N prospectos a un asesor específico"""
+    await send_message(session, chat_id,
+                       f"⏳ Asignando {cantidad} prospectos al asesor `{telegram_asesor}`...")
+ 
+    r = await llamar_apps_script(session, {
+        "accion":           "asignar_a_asesor",
+        "telegram_asesor":  str(telegram_asesor),
+        "cantidad":         int(cantidad),
+    })
+ 
+    if r.get("ok"):
+        asignados    = r.get("asignados", 0)
+        nombre_asesor = r.get("nombre_asesor", "Asesor")
+        prospectos   = r.get("prospectos", [])
+ 
+        await send_message(session, chat_id,
+                           f"✅ *{asignados} prospectos asignados a {nombre_asesor}*\n"
+                           f"Enviando al Telegram del asesor...")
+ 
+        # Enviar cada prospecto al Telegram del asesor
+        enviados = 0
+        for p in prospectos:
+            ok = await enviar_prospecto_asesor(session, p, telegram_asesor)
+            if ok:
+                enviados += 1
+            await asyncio.sleep(0.8)
+ 
+        await send_message(session, chat_id,
+                           f"✅ *Completado*\n"
+                           f"📤 Enviados al Telegram: *{enviados}/{asignados}*\n"
+                           f"📋 Marcados como ASIGNADO en el Sheet con fecha y nombre del asesor.")
+    else:
+        msg = f"⚠️ Error al asignar: {r.get('error', 'desconocido')}"
+        await send_message(session, chat_id, msg)
+ 
+async def enviar_prospecto_asesor(session, p, chat_destino):
+    """Envía un prospecto al Telegram del asesor"""
+    try:
+        negocio  = p.get("negocio", "")
+        zona     = p.get("zona", "")
+        telefono = p.get("telefono", "")
+        fuente   = p.get("fuente", "")
+        score    = p.get("score", 0)
+        tipo     = p.get("tipo", "persona")
+        esp      = p.get("especialidad", "")
+ 
+        tel_wa = re.sub(r'\D', '', telefono)
+        if tel_wa and not tel_wa.startswith("1") and len(tel_wa) == 10:
+            tel_wa = "1" + tel_wa
+ 
+        EMOJI_TIPO = {
+            "persona": "👤", "abogado": "⚖️", "ingeniero": "🔧",
+            "contador": "📊", "enfermera": "💉", "arquitecto": "🏛️",
+            "medico_pediatra": "👶", "medico_alergista": "🤧",
+            "medico_general": "🩺", "medico_neumólogo": "🫁", "psicologo": "🧠",
+        }
+ 
+        def estrellas(s):
+            if s >= 8:   return "⭐⭐⭐"
+            elif s >= 5: return "⭐⭐"
+            elif s >= 3: return "⭐"
+            return ""
+ 
+        emoji_t   = EMOJI_TIPO.get(tipo, "👤")
+        label     = esp if esp else tipo.replace("_", " ").upper()
+        nombre_s  = re.sub(r'[_*\[\]()~`>#+=|{}.!-]', ' ', negocio)
+        wa_url    = f"https://wa.me/{tel_wa}?text={quote(MENSAJE_WHATSAPP)}" if tel_wa else "https://wa.me/"
+        clave     = negocio[:30].replace("|", "")
+ 
+        msg = (
+            f"{emoji_t} *{label}* {estrellas(score)}\n\n"
+            f"👤 *Nombre:*\n{nombre_s}\n\n"
+            f"📍 *Zona:* {zona}\n"
+            f"📞 *Teléfono:* {telefono if telefono else 'No disponible'}\n"
+            f"📋 *Fuente:* {fuente}"
+        )
+ 
+        kb = {"inline_keyboard": [
+            [{"text": "📲 ENVIAR WHATSAPP", "url": wa_url}],
+            [{"text": "✅ Contactado",  "callback_data": f"estado|Contactado|{clave}"},
+             {"text": "🔥 Interesado",  "callback_data": f"estado|Interesado|{clave}"},
+             {"text": "❌ No interesa", "callback_data": f"estado|No_interesa|{clave}"}]
+        ]}
+ 
+        url = f"{BASE_URL}/sendMessage"
+        async with session.post(url, json={
+            "chat_id":      chat_destino,
+            "text":         msg,
+            "parse_mode":   "Markdown",
+            "reply_markup": json.dumps(kb)
+        }, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            r = await resp.json()
+            return r.get("ok", False)
+    except Exception as e:
+        log.error(f"enviar_prospecto_asesor error: {e}")
+        return False
+ 
+async def cmd_stats(session, chat_id):
+    """Estadísticas generales"""
+    r = await llamar_apps_script(session, {"accion": "obtener_stats"})
+    if r.get("ok"):
+        s = r.get("stats", {})
+        msg = (
+            f"📊 *Estadísticas Blandino CRM*\n\n"
+            f"📋 Total prospectos: *{s.get('total', 0)}*\n"
+            f"⏳ Pendientes: *{s.get('pendientes', 0)}*\n"
+            f"📤 Asignados: *{s.get('asignados', 0)}*\n"
+            f"✅ Contactados: *{s.get('contactados', 0)}*\n"
+            f"🔥 Interesados: *{s.get('interesados', 0)}*\n"
+            f"🏆 Cerrados: *{s.get('cerrados', 0)}*\n\n"
+            f"👤 Personas: *{s.get('personas', 0)}*\n"
+            f"🩺 Médicos: *{s.get('medicos', 0)}*\n"
+            f"🧠 Psicólogos: *{s.get('psicologos', 0)}*\n\n"
+            f"📈 Tasa contacto: *{s.get('tasa_contacto', 0)}%*"
+        )
+        # Ranking de asesores
+        ranking = s.get("ranking_asesores", [])
+        if ranking:
+            msg += "\n\n🏅 *Ranking asesores:*\n"
+            for i, a in enumerate(ranking[:5], 1):
+                msg += f"{i}. {a.get('nombre')} — {a.get('cerrados', 0)} cerrados\n"
+    else:
+        msg = "⚠️ No se pudieron obtener las estadísticas."
+    await send_message(session, chat_id, msg)
+ 
+# ======================================
+# COMANDOS ASESOR
+# ======================================
+ 
+async def cmd_start(session, chat_id, usuario):
+    nombre   = (usuario.get("first_name", "") + " " + usuario.get("last_name", "")).strip()
+    username = usuario.get("username", "")
+    log.info(f"/start de {nombre} ({chat_id})")
+ 
+    r = await llamar_apps_script(session, {
+        "accion":   "registrar_asesor",
+        "chat_id":  str(chat_id),
+        "nombre":   nombre,
+        "username": username or "",
+    })
+ 
+    if r.get("ok"):
+        msg = (
+            f"✅ *¡Bienvenido a Blandino Leads, {nombre}!*\n\n"
+            f"Quedaste registrado como asesor.\n"
+            f"🆔 Tu ID: `{chat_id}`\n\n"
+            f"El supervisor te asignará prospectos pronto.\n"
+            f"Cuando los recibas, usa los botones para marcar el estado.\n\n"
+            f"Comandos:\n"
+            f"• /id — Ver tu ID\n"
+            f"• /misprospectos — Ver tus prospectos asignados\n"
+            f"• /ayuda — Ayuda"
+        )
+    elif "Ya registrado" in str(r.get("error", "")):
+        msg = (
+            f"👋 *¡Hola de nuevo, {nombre}!*\n\n"
+            f"Ya estás registrado.\n"
+            f"🆔 Tu ID: `{chat_id}`\n\n"
+            f"El supervisor te asignará prospectos cuando estén disponibles."
+        )
+    else:
+        msg = (
+            f"✅ *¡Hola {nombre}!*\n\n"
+            f"🆔 Tu ID de Telegram es: `{chat_id}`\n\n"
+            f"Comparte este número con el supervisor para recibir prospectos."
+        )
+ 
+    await send_message(session, chat_id, msg)
+ 
+    # Notificar al supervisor
+    if ADMIN_CHAT_ID and str(chat_id) != str(ADMIN_CHAT_ID):
+        await send_message(session, ADMIN_CHAT_ID,
+                           f"🆕 *Nuevo asesor registrado*\n"
+                           f"👤 {nombre}\n"
+                           f"🆔 `{chat_id}`\n"
+                           f"📱 @{username or 'sin username'}\n\n"
+                           f"Para asignarle prospectos:\n"
+                           f"`/asignar 50 {chat_id}`")
+ 
+async def cmd_id(session, chat_id, usuario):
+    nombre = usuario.get("first_name", "")
+    await send_message(session, chat_id,
+                       f"🆔 *Tu ID de Telegram*\n\n`{chat_id}`\n\n"
+                       f"Comparte este número con el supervisor.")
+ 
+async def cmd_mis_prospectos(session, chat_id):
+    r = await llamar_apps_script(session, {
+        "accion":    "mis_prospectos",
+        "chat_id":   str(chat_id),
+    })
+    if r.get("ok"):
+        total       = r.get("total", 0)
+        pendientes  = r.get("pendientes", 0)
+        contactados = r.get("contactados", 0)
+        interesados = r.get("interesados", 0)
+        cerrados    = r.get("cerrados", 0)
+        msg = (
+            f"📊 *Tus prospectos*\n\n"
+            f"📋 Total asignados: *{total}*\n"
+            f"⏳ Pendientes: *{pendientes}*\n"
+            f"✅ Contactados: *{contactados}*\n"
+            f"🔥 Interesados: *{interesados}*\n"
+            f"🏆 Cerrados: *{cerrados}*"
+        )
+    else:
+        msg = "⚠️ No se pudo obtener tu información."
+    await send_message(session, chat_id, msg)
+ 
+async def cmd_ayuda(session, chat_id, es_sup):
+    if es_sup:
+        msg = (
+            f"🤖 *Blandino Leads Bot — Comandos Supervisor*\n\n"
+            f"• /pendientes — Ver prospectos sin asignar\n"
+            f"• /asesores — Ver lista de asesores\n"
+            f"• /asignar [N] [ID] — Asignar N prospectos al asesor\n"
+            f"  Ejemplo: `/asignar 50 6497548325`\n"
+            f"• /stats — Ver estadísticas generales\n"
+            f"• /ayuda — Ver esta ayuda"
+        )
+    else:
+        msg = (
+            f"🤖 *Blandino Leads Bot — Comandos Asesor*\n\n"
+            f"• /start — Registrarte\n"
+            f"• /id — Ver tu ID de Telegram\n"
+            f"• /misprospectos — Ver tus prospectos\n"
+            f"• /ayuda — Ver esta ayuda\n\n"
+            f"📲 Cuando recibas prospectos usa los botones:\n"
+            f"✅ Contactado | 🔥 Interesado | ❌ No interesa"
+        )
+    await send_message(session, chat_id, msg)
+ 
+# ======================================
+# PROCESADOR DE UPDATES
+# ======================================
+ 
+async def procesar_update(session, update):
+    try:
+        # Callback buttons (✅ Contactado etc.)
+        if "callback_query" in update:
+            cb      = update["callback_query"]
+            data    = cb.get("data", "")
+            chat_id = cb["message"]["chat"]["id"]
+            partes  = data.split("|")
+ 
+            if partes[0] == "estado" and len(partes) >= 3:
+                nuevo_estado = partes[1]
+                negocio      = partes[2]
+                await llamar_apps_script(session, {
+                    "accion":       "actualizar_estado",
+                    "negocio":      negocio,
+                    "nuevo_estado": nuevo_estado,
+                    "asesor_id":    str(chat_id),
+                })
+                iconos = {"Contactado": "✅", "Interesado": "🔥", "No_interesa": "❌"}
+                url = f"{BASE_URL}/answerCallbackQuery"
+                async with session.post(url, json={
+                    "callback_query_id": cb["id"],
+                    "text": f"{iconos.get(nuevo_estado, '📝')} Marcado como {nuevo_estado}"
+                }, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    pass
+            return
+ 
+        msg = update.get("message")
+        if not msg:
+            return
+ 
+        chat_id = msg["chat"]["id"]
+        texto   = msg.get("text", "").strip()
+        usuario = msg.get("from", {})
+        es_sup  = es_supervisor(chat_id)
+ 
+        if not texto:
+            return
+ 
+        log.info(f"Msg de {'SUPERVISOR' if es_sup else 'asesor'} {chat_id}: {texto[:60]}")
+ 
+        # ── Comandos supervisor ──
+        if texto.startswith("/pendientes") and es_sup:
+            await cmd_pendientes(session, chat_id)
+ 
+        elif texto.startswith("/asesores") and es_sup:
+            await cmd_asesores(session, chat_id)
+ 
+        elif texto.startswith("/asignar") and es_sup:
+            partes = texto.split()
+            if len(partes) == 3:
+                try:
+                    cantidad         = int(partes[1])
+                    telegram_asesor  = partes[2]
+                    await cmd_asignar(session, chat_id, cantidad, telegram_asesor)
+                except ValueError:
+                    await send_message(session, chat_id,
+                                       "❌ Formato incorrecto.\nUsa: `/asignar 50 6497548325`")
+            else:
+                await send_message(session, chat_id,
+                                   "❌ Formato incorrecto.\nUsa: `/asignar [cantidad] [ID_asesor]`\n"
+                                   "Ejemplo: `/asignar 50 6497548325`")
+ 
+        elif texto.startswith("/stats"):
+            await cmd_stats(session, chat_id)
+ 
+        # ── Comandos asesor ──
+        elif texto.startswith("/start"):
+            await cmd_start(session, chat_id, usuario)
+ 
+        elif texto.startswith("/id"):
+            await cmd_id(session, chat_id, usuario)
+ 
+        elif texto.startswith("/misprospectos"):
+            await cmd_mis_prospectos(session, chat_id)
+ 
+        elif texto.startswith("/ayuda") or texto.startswith("/help"):
+            await cmd_ayuda(session, chat_id, es_sup)
+ 
+        else:
+            if es_sup:
+                await send_message(session, chat_id,
+                                   "❓ Comando no reconocido.\nUsa /ayuda para ver los comandos.")
+            else:
+                await send_message(session, chat_id,
+                                   "❓ Comando no reconocido.\nUsa /ayuda para ver los comandos disponibles.")
+ 
+    except Exception as e:
+        log.error(f"procesar_update error: {e}")
+ 
+# ======================================
+# LOOP PRINCIPAL
+# ======================================
+ 
+async def main():
+    log.info("="*55)
+    log.info("  BLANDINO LEADS BOT v2.0")
+    log.info("  Supervisor: /pendientes /asesores /asignar /stats")
+    log.info("  Asesor: /start /id /misprospectos")
+    log.info("  Ctrl+C para detener")
+    log.info("="*55)
+ 
+    offset = 0
+    async with aiohttp.ClientSession() as session:
+        if ADMIN_CHAT_ID:
+            await send_message(session, ADMIN_CHAT_ID,
+                               "🟢 *Blandino Leads Bot v2.0 activo*\n\n"
+                               "Comandos disponibles:\n"
+                               "• /pendientes\n"
+                               "• /asesores\n"
+                               "• /asignar [N] [ID]\n"
+                               "• /stats")
+        while True:
+            try:
+                updates = await get_updates(session, offset)
+                for update in updates:
+                    await procesar_update(session, update)
+                    offset = update["update_id"] + 1
+            except KeyboardInterrupt:
+                log.info("Bot detenido.")
+                break
+            except Exception as e:
+                log.error(f"Loop error: {e}")
+                await asyncio.sleep(5)
+ 
+if __name__ == "__main__":
+    asyncio.run(main())
+ 
